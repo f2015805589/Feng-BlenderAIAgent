@@ -8,10 +8,10 @@
 bl_info = {
     "name": "峰 の AI Agent",
     "author": "姺峰",
-    "version": (2, 2, 0),
+    "version": (2, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D View > N Panel > AI Agent",
-    "description": "Cursor 风格 AI Agent：实时显示 + 示例库 + 多会话",
+    "description": "Blender AI Agent：Agent / Plan / Ask 三模式 + 示例库 + 多会话",
     "category": "Object",
 }
 
@@ -19,6 +19,7 @@ import bpy
 import json
 import re
 import ssl
+import sys
 import base64
 import tempfile
 import os
@@ -29,8 +30,15 @@ import queue
 from bpy.props import StringProperty, BoolProperty, IntProperty, EnumProperty
 
 from .mcp_tools import MinimalCodeExecutor, BlenderRAG, BlenderVerifier, BlenderMCP
-from .examples_manager import OperationRecorder, ExamplesLibrary
+from .examples_manager import OperationRecorder, ExamplesLibrary, ProjectContext, BlenderVersionInfo
 from .session_manager import Session, SessionManager
+from .agent_loop import AgentLoopEngine
+from .local_cache import (
+    SceneContextCache, PlanCache, ResponseCache, SystemPromptCache,
+    get_all_stats as _cache_get_all_stats,
+    clear_all_caches as _cache_clear_all,
+    clear_expired as _cache_clear_expired,
+)
 
 
 # ------------------------------------------------------------
@@ -140,37 +148,33 @@ def _sync_session_to_state():
 
 
 # ------------------------------------------------------------
-#  Token 统计 & 智能缓存 (基于关键词相似度)
+#  Token 统计
 # ------------------------------------------------------------
 
 import hashlib
 import re as regex
 
-_global_cache = {}  # 全局缓存（所有会话共享）
-_cache_max_size = 200  # 增大缓存容量
+# 旧版内存缓存已由 local_cache.py 的磁盘缓存替代
+# 保留 _global_cache 引用供旧代码兼容（不再使用）
+_global_cache = {}
+_cache_max_size = 200
 
 
 def _extract_keywords(text: str) -> set:
-    """提取文本中的关键词（用于相似度匹配）"""
-    # 中文分词（简单按字符）+ 英文分词
+    """提取文本中的关键词（供 token 统计显示使用）"""
     text = text.lower()
-    # 提取英文单词
     english_words = set(regex.findall(r'[a-z]+', text))
-    # 提取中文关键词（2-4字组合）
     chinese_chars = regex.findall(r'[\u4e00-\u9fff]+', text)
     chinese_keywords = set()
     for chars in chinese_chars:
         chinese_keywords.add(chars)
-        # 添加2字组合
         for i in range(len(chars) - 1):
             chinese_keywords.add(chars[i:i+2])
-    # 提取数字
     numbers = set(regex.findall(r'\d+\.?\d*', text))
     return english_words | chinese_keywords | numbers
 
 
 def _calculate_similarity(keywords1: set, keywords2: set) -> float:
-    """计算两个关键词集合的相似度 (Jaccard)"""
     if not keywords1 or not keywords2:
         return 0.0
     intersection = len(keywords1 & keywords2)
@@ -179,54 +183,20 @@ def _calculate_similarity(keywords1: set, keywords2: set) -> float:
 
 
 def _get_cache_key(system_prompt: str, user_prompt: str, model_id: str) -> str:
-    """生成精确缓存键"""
     content = f"{model_id}:{system_prompt}:{user_prompt}"
     return hashlib.md5(content.encode()).hexdigest()
 
 
 def _find_similar_cache(user_prompt: str, model_id: str, cache_dict: dict, threshold: float = 0.7):
-    """在缓存中查找相似的请求
-
-    Args:
-        user_prompt: 用户输入
-        model_id: 模型ID
-        cache_dict: 缓存字典
-        threshold: 相似度阈值 (0-1)
-
-    Returns:
-        (cache_entry, similarity) 或 (None, 0)
-    """
-    if not cache_dict:
-        return None, 0
-
-    user_keywords = _extract_keywords(user_prompt)
-    best_match = None
-    best_similarity = 0
-
-    for key, entry in cache_dict.items():
-        # 检查模型是否匹配
-        if entry.get("model_id") != model_id:
-            continue
-
-        cached_keywords = entry.get("keywords", set())
-        if not cached_keywords:
-            continue
-
-        similarity = _calculate_similarity(user_keywords, cached_keywords)
-        if similarity > best_similarity and similarity >= threshold:
-            best_similarity = similarity
-            best_match = entry
-
-    return best_match, best_similarity
+    """已弃用：相似度 LLM response 缓存不安全，仅保留供旧代码调用"""
+    return None, 0
 
 
 def _get_session_stats():
-    """获取当前会话的 token 统计"""
     return _get_current_session().token_stats
 
 
 def _get_cache_hit_rate() -> float:
-    """获取当前会话缓存命中率"""
     stats = _get_session_stats()
     total = stats["cache_hits"] + stats["cache_misses"]
     if total == 0:
@@ -235,7 +205,6 @@ def _get_cache_hit_rate() -> float:
 
 
 def reset_token_stats():
-    """重置当前会话的统计"""
     global _global_cache
     session = _get_current_session()
     session.token_stats = {
@@ -247,7 +216,7 @@ def reset_token_stats():
         "cache_misses": 0,
         "similar_hits": 0,
     }
-    _global_cache = {}  # 清空全局缓存
+    _global_cache = {}
     session.save()
 
 
@@ -256,45 +225,40 @@ def reset_token_stats():
 # ------------------------------------------------------------
 
 def _post_chat(base_url, api_key, model_id, system_prompt, user_prompt, timeout=120, use_cache=True, max_tokens=16384, provider="custom"):
+    """发送请求到 LLM，使用 ResponseCache 做精确磁盘缓存。
+    注意：缓存键基于 system_prompt + user_prompt 的哈希，完全相同才命中。
+    不做相似度 response 缓存（相似 goal 的计划复用由 PlanCache 负责）。
+    """
     global _global_cache
     session = _get_current_session()
     stats = session.token_stats
 
-    # 检查设置中的本地缓存开关
+    # 检查缓存开关（新版默认开启）
     try:
         cache_enabled = use_cache and bpy.context.window_manager.ai_agent.enable_local_cache
     except Exception:
-        cache_enabled = False
+        cache_enabled = True  # 默认开启
 
-    # 1. 精确匹配全局缓存
-    cache_key = _get_cache_key(system_prompt, user_prompt, model_id)
-    if cache_enabled and cache_key in _global_cache:
-        stats["cache_hits"] += 1
-        cached = _global_cache[cache_key]
-        print(f"[Cache] 精确命中，节省 {cached.get('tokens', {}).get('total', 0)} tokens")
-        return cached["response"]
+    # ── 精确磁盘缓存查找 ──
+    cache_key = None
+    if cache_enabled:
+        cache_key = ResponseCache.make_key(model_id, system_prompt, user_prompt)
+        cached_resp = ResponseCache.get(cache_key)
+        if cached_resp is not None:
+            stats["cache_hits"] = stats.get("cache_hits", 0) + 1
+            return cached_resp
 
-    # 2. 相似度匹配全局缓存（仅对用户目标类请求）
-    if cache_enabled and "目标" in user_prompt:
-        similar_entry, similarity = _find_similar_cache(user_prompt, model_id, _global_cache, threshold=0.75)
-        if similar_entry:
-            stats["cache_hits"] += 1
-            stats["similar_hits"] = stats.get("similar_hits", 0) + 1
-            print(f"[Cache] 相似命中 ({similarity:.0%})，节省 {similar_entry.get('tokens', {}).get('total', 0)} tokens")
-            return similar_entry["response"]
+    stats["cache_misses"] = stats.get("cache_misses", 0) + 1
+    stats["total_requests"] = stats.get("total_requests", 0) + 1
 
-    stats["cache_misses"] += 1
-    stats["total_requests"] += 1
-
-    # 构建 API URL
+    # ── 构建 API URL ──
     url = _build_api_url(provider, base_url)
 
-    # 检查是否使用 Anthropic 原生格式
+    # ── 检查是否使用 Anthropic 原生格式 ──
     provider_config = API_PROVIDERS.get(provider, {})
     use_anthropic = provider_config.get("use_anthropic_format", False)
 
     if use_anthropic:
-        # Anthropic Claude 原生 API 格式
         headers = {
             "Content-Type": "application/json",
             "x-api-key": api_key,
@@ -309,7 +273,6 @@ def _post_chat(base_url, api_key, model_id, system_prompt, user_prompt, timeout=
             "max_tokens": max_tokens,
         }
     else:
-        # OpenAI 兼容格式
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -331,46 +294,34 @@ def _post_chat(base_url, api_key, model_id, system_prompt, user_prompt, timeout=
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         resp_text = resp.read().decode("utf-8")
 
-    # 解析 token 使用量并缓存到全局
+    # ── 解析 token 统计 + 写入磁盘缓存 ──
+    total_tokens = 0
     try:
         js = json.loads(resp_text)
         if "usage" in js:
             usage = js["usage"]
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
-            total = usage.get("total_tokens", prompt_tokens + completion_tokens)
+            total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
 
-            # API 服务端缓存统计（Anthropic/OpenAI 等）
             cache_creation = usage.get("cache_creation_input_tokens", 0)
             cache_read = usage.get("cache_read_input_tokens", 0)
 
-            stats["total_prompt_tokens"] += prompt_tokens
-            stats["total_completion_tokens"] += completion_tokens
-            stats["total_tokens"] += total
-
-            # 累计服务端缓存统计
+            stats["total_prompt_tokens"] = stats.get("total_prompt_tokens", 0) + prompt_tokens
+            stats["total_completion_tokens"] = stats.get("total_completion_tokens", 0) + completion_tokens
+            stats["total_tokens"] = stats.get("total_tokens", 0) + total_tokens
             stats["api_cache_creation"] = stats.get("api_cache_creation", 0) + cache_creation
             stats["api_cache_read"] = stats.get("api_cache_read", 0) + cache_read
             if cache_read > 0:
                 stats["api_cache_hits"] = stats.get("api_cache_hits", 0) + 1
-
-            if cache_read > 0:
-                print(f"[Tokens] 本次: {prompt_tokens}+{completion_tokens}={total} (API缓存读取:{cache_read}), 累计: {stats['total_tokens']}")
+                print(f"[Tokens] {prompt_tokens}+{completion_tokens}={total_tokens} (API缓存读:{cache_read}), 累计: {stats['total_tokens']}")
             else:
-                print(f"[Tokens] 本次: {prompt_tokens}+{completion_tokens}={total}, 累计: {stats['total_tokens']}")
+                print(f"[Tokens] {prompt_tokens}+{completion_tokens}={total_tokens}, 累计: {stats['total_tokens']}")
 
-            # 缓存到全局（所有会话共享，仅在开关打开时）
-            if cache_enabled:
-                if len(_global_cache) >= _cache_max_size:
-                    oldest_key = next(iter(_global_cache))
-                    del _global_cache[oldest_key]
+        # ── 写入磁盘缓存（仅精确匹配，不做相似度） ──
+        if cache_enabled and cache_key:
+            ResponseCache.set(cache_key, resp_text, total_tokens)
 
-                _global_cache[cache_key] = {
-                    "response": resp_text,
-                    "tokens": {"prompt": prompt_tokens, "completion": completion_tokens, "total": total},
-                    "model_id": model_id,
-                    "keywords": _extract_keywords(user_prompt),
-                }
     except Exception:
         pass
 
@@ -738,6 +689,35 @@ SCREENSHOT_VERIFY_SYSTEM_PROMPT = """你是一个 Blender 3D 场景视觉验证�
 ```"""
 
 
+def _format_examples_lightweight(examples: list) -> str:
+    """
+    将示例格式化为轻量版 few-shot 注入（只含步骤描述，不含代码）。
+    用于 Agent 模式 system prompt 注入，节省 token。
+    完整版（含代码）仍在 Plan/Ask 模式的 format_examples_for_prompt 中使用。
+    """
+    if not examples:
+        return ""
+    lines = ["\n\n## 相关参考示例（仅供步骤规划参考）"]
+    for i, ex_info in enumerate(examples, 1):
+        ex = ExamplesLibrary.load_example(ex_info["filepath"])
+        if not ex:
+            continue
+        lines.append(f"\n【示例{i}】{ex.get('goal', '')}")
+        steps = ex.get("steps", [])
+        if steps:
+            for s in steps[:6]:  # 最多6步
+                desc = s.get("description") or s.get("label") or s.get("operator", "")
+                if desc:
+                    lines.append(f"  {s.get('step', s.get('id', ''))}: {desc[:60]}")
+        elif ex.get("type") == "scene_snapshot":
+            scene = ex.get("scene", {})
+            objs = scene.get("objects", [])
+            if objs:
+                obj_names = [f"{o['name']}({o['type']})" for o in objs[:4]]
+                lines.append(f"  场景: {', '.join(obj_names)}")
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------
 #  异步 Agent 核心引擎
 # ------------------------------------------------------------
@@ -945,13 +925,25 @@ class AsyncAgentCore:
     def run(self, goal):
         """在后台线程中运行"""
         try:
-            self._log(f"🎯 目标: {goal}", "starting")
+            # 判断当前是 Plan 还是 Ask 模式
+            try:
+                cur_mode = bpy.context.window_manager.ai_agent.run_mode
+            except Exception:
+                cur_mode = "plan"
+            mode_label = "Plan 模式" if cur_mode != "ask" else "Ask 模式"
+            self._log(f"🎯 [{mode_label}] {goal}", "starting")
             self._log("=" * 40)
 
-            # Phase 1: RAG
+
+            # Phase 1: RAG — 使用 SceneContextCache 避免重复扫描
             self._log("Phase 1/4 · RAG — 收集场景上下文...", "rag")
-            scene_ctx = BlenderRAG.get_scene_context_text()
-            self._log(f"  场景已扫描: {len(bpy.data.objects)} 个物体")
+            scene_ctx = SceneContextCache.get()
+            if scene_ctx is None:
+                scene_ctx = BlenderRAG.get_scene_context_text()
+                SceneContextCache.set(scene_ctx)
+                self._log(f"  场景已扫描: {len(bpy.data.objects)} 个物体")
+            else:
+                self._log(f"  场景上下文 (缓存): {len(bpy.data.objects)} 个物体")
 
             if _agent_state["stop_requested"]:
                 raise InterruptedError("用户停止")
@@ -975,43 +967,71 @@ class AsyncAgentCore:
             except Exception as e:
                 self._log(f"  ⚠ API 检测失败: {e}")
 
-            # Phase 2: Plan (with examples)
+            # Phase 2: Plan — 先查 PlanCache，相似目标直接复用计划结构
             self._log("Phase 2/4 · Planning — 制定执行计划...", "planning")
 
-            # 搜索相关示例
-            examples = ExamplesLibrary.search_examples(goal, limit=2)
-            examples_prompt = ""
-            if examples:
-                self._log(f"  找到 {len(examples)} 个相关示例")
-                examples_prompt = ExamplesLibrary.format_examples_for_prompt(examples)
-
-            mcp_desc = BlenderMCP.get_tools_prompt()
-            sys_prompt = PLAN_SYSTEM_PROMPT.replace("{mcp_tools}", mcp_desc)
-            # 添加 API 参考信息到用户消息
-            user_msg = f"目标: {goal}\n\n当前场景状态:\n{scene_ctx}{examples_prompt}{api_prompt}"
-
-            # 如果有附加参考图片，带图片调用 LLM
-            ref_images = [img["base64"] for img in _attached_images if img.get("base64")]
-            if ref_images:
-                self._log(f"  📎 附加 {len(ref_images)} 张参考图片")
-                user_msg += f"\n\n（用户附加了 {len(ref_images)} 张参考图片，请参考图片内容进行规划）"
-                reply = self._call_llm_with_images(sys_prompt, user_msg, ref_images)
-            else:
-                reply = self._call_llm(sys_prompt, user_msg)
-            plan_data = _extract_json(reply)
-
-            # --- 兼容旧格式 + 解析 alternatives ---
-            alternatives = []
-            if plan_data and "alternatives" in plan_data and plan_data["alternatives"]:
-                alternatives = plan_data["alternatives"]
-            elif plan_data and "steps" in plan_data:
-                # 旧格式：直接有 steps，包装成单方案
+            # 先查 PlanCache（磁盘）
+            cached_plan = PlanCache.find(goal, self.model_id)
+            if cached_plan and not _attached_images:
+                # 命中计划缓存：复用步骤结构，跳过规划 LLM 调用
+                sim_pct = int(cached_plan.get("_similarity", 0) * 100)
+                self._log(f"  📦 计划缓存命中 (相似度 {sim_pct}%)，跳过规划 LLM")
                 alternatives = [{
-                    "name": "默认方案",
-                    "description": plan_data.get("analysis", goal),
-                    "steps": plan_data["steps"],
-                    "verification": plan_data.get("verification", []),
+                    "name": "缓存方案",
+                    "description": cached_plan.get("analysis", goal),
+                    "steps": cached_plan["steps"],
+                    "verification": cached_plan.get("verification", []),
                 }]
+                plan_data = cached_plan
+            else:
+                # 未命中：调用 LLM 规划
+                examples = ExamplesLibrary.search_examples(goal, limit=2)
+                examples_prompt = ""
+                if examples:
+                    self._log(f"  找到 {len(examples)} 个相关示例")
+                    examples_prompt = ExamplesLibrary.format_examples_for_prompt(examples)
+
+
+                mcp_desc = BlenderMCP.get_tools_prompt()
+                sys_prompt = PLAN_SYSTEM_PROMPT.replace("{mcp_tools}", mcp_desc)
+
+                # 注入项目偏好 + 版本信息（统一与 Agent 模式一致）
+                project_section = ProjectContext.get_prompt_section()
+                version_section = BlenderVersionInfo.get_prompt_section()
+                if project_section or version_section:
+                    sys_prompt = sys_prompt + version_section + project_section
+
+                user_msg = f"目标: {goal}\n\n当前场景状态:\n{scene_ctx}{examples_prompt}{api_prompt}"
+
+                ref_images = [img["base64"] for img in _attached_images if img.get("base64")]
+                if ref_images:
+                    self._log(f"  📎 附加 {len(ref_images)} 张参考图片")
+                    user_msg += f"\n\n（用户附加了 {len(ref_images)} 张参考图片，请参考图片内容进行规划）"
+                    reply = self._call_llm_with_images(sys_prompt, user_msg, ref_images)
+                else:
+                    reply = self._call_llm(sys_prompt, user_msg)
+                plan_data = _extract_json(reply)
+
+                # --- 兼容旧格式 + 解析 alternatives ---
+                alternatives = []
+                if plan_data and "alternatives" in plan_data and plan_data["alternatives"]:
+                    alternatives = plan_data["alternatives"]
+                elif plan_data and "steps" in plan_data:
+                    alternatives = [{
+                        "name": "默认方案",
+                        "description": plan_data.get("analysis", goal),
+                        "steps": plan_data["steps"],
+                        "verification": plan_data.get("verification", []),
+                    }]
+
+                # 规划成功后保存到 PlanCache（只保存无参考图的纯文本规划）
+                if alternatives and not ref_images:
+                    chosen_for_cache = alternatives[0]
+                    PlanCache.save(goal, self.model_id, {
+                        "steps": chosen_for_cache["steps"],
+                        "analysis": plan_data.get("analysis", goal) if plan_data else goal,
+                        "verification": chosen_for_cache.get("verification", []),
+                    })
 
             if not alternatives:
                 self._log("  规划失败，使用单步回退方案")
@@ -1165,6 +1185,9 @@ class AsyncAgentCore:
                         exec_logs, exec_status = self._execute_code_sync(
                             code, sid, step['description']
                         )
+                        # 代码执行后场景状态变化，使 SceneContextCache 失效
+                        if exec_status == "Success":
+                            SceneContextCache.invalidate()
 
                     self.conversation_history.append({
                         "step_id": sid,
@@ -1825,8 +1848,9 @@ class AIAgentSettings(bpy.types.PropertyGroup):
         name="运行模式",
         description="选择 Agent 的运行模式",
         items=[
-            ("agent", "Agent", "自动执行所有步骤，无需确认"),
-            ("ask", "Ask", "每步执行前询问用户确认"),
+            ("agent", "Agent", "LLM 自主调用工具，真正的 Tool-Use 闭环（推荐）"),
+            ("plan",  "Plan",  "规划模式：先生成执行计划，再逐步自动执行"),
+            ("ask",   "Ask",   "确认模式：每步执行前询问用户确认"),
         ],
         default="agent",
     )
@@ -1844,8 +1868,8 @@ class AIAgentSettings(bpy.types.PropertyGroup):
     )
     enable_local_cache: BoolProperty(
         name="本地缓存",
-        description="启用后，相同或相似的请求会直接使用本地缓存结果，跳过API调用",
-        default=False,
+        description="启用后，相同目标的执行计划和相同请求的 LLM 响应将被磁盘缓存，重启 Blender 后仍有效",
+        default=True,
         update=_on_setting_update,
     )
     max_keyframes: IntProperty(
@@ -1953,22 +1977,75 @@ class AI_OT_agent_run(bpy.types.Operator):
         while not _result_queue.empty():
             _result_queue.get_nowait()
 
-        # 启动后台线程
-        agent = AsyncAgentCore(base_url, api_key, model_id, _log_queue, _result_queue,
-                               max_tokens=prefs.max_tokens,
-                               enable_screenshot_verify=prefs.enable_screenshot_verify,
-                               provider=provider)
-        thread = threading.Thread(
-            target=agent.run,
-            args=(goal,),
-            daemon=True
-        )
+
+        run_mode = settings.run_mode
+
+        if run_mode == "agent":
+            # ── Agent 模式（LLM 自主工具调用）──
+            _agent_state["logs"].append("🤖 [Agent 模式] LLM 自主工具调用")
+
+            # 构建稳定上下文注入（类似 Claude Code 的 getUserContext/getSystemContext）
+            project_ctx = ProjectContext.get_prompt_section()
+            if project_ctx:
+                _agent_state["logs"].append("  📋 已加载项目偏好文件")
+
+            version_info = BlenderVersionInfo.get_prompt_section()
+
+            # 按目标匹配相关示例（轻量 few-shot，只提步骤描述不含完整代码）
+            examples_ctx = ""
+            try:
+                rel_examples = ExamplesLibrary.search_examples(goal, limit=2)
+                if rel_examples:
+                    examples_ctx = _format_examples_lightweight(rel_examples)
+                    _agent_state["logs"].append(f"  📚 参考 {len(rel_examples)} 个相关示例")
+            except Exception:
+                pass
+
+            def stop_check():
+                return _agent_state["stop_requested"]
+
+            engine = AgentLoopEngine(
+                base_url=base_url,
+                api_key=api_key,
+                model_id=model_id,
+                provider=provider,
+                log_queue=_log_queue,
+                exec_done_event=_exec_done_event,
+                exec_result_dict=_exec_result,
+                screenshot_done_event=_screenshot_done_event,
+                screenshot_result_dict=_screenshot_result,
+                result_queue=_result_queue,
+                stop_flag_ref=stop_check,
+                max_tokens=prefs.max_tokens,
+                timeout=120,
+                project_context=project_ctx,
+                version_info=version_info,
+                examples_context=examples_ctx,
+            )
+            thread = threading.Thread(
+                target=engine.run,
+                args=(goal,),
+                daemon=True
+            )
+        else:
+            # ── Plan / Ask 模式（经典规划执行）──
+            agent = AsyncAgentCore(base_url, api_key, model_id, _log_queue, _result_queue,
+                                   max_tokens=prefs.max_tokens,
+                                   enable_screenshot_verify=prefs.enable_screenshot_verify,
+                                   provider=provider)
+            thread = threading.Thread(
+                target=agent.run,
+                args=(goal,),
+                daemon=True
+            )
+
         thread.start()
 
         # 启动 Timer 刷新 UI
         bpy.app.timers.register(_timer_callback, first_interval=0.1)
 
-        self.report({"INFO"}, "Agent 已启动...")
+        mode_label = {"agent": "Agent", "plan": "Plan", "ask": "Ask"}.get(run_mode, run_mode)
+        self.report({"INFO"}, f"Agent 已启动 ({mode_label} 模式)...")
         return {"FINISHED"}
 
 
@@ -2009,6 +2086,70 @@ class AI_OT_agent_clear(bpy.types.Operator):
             "pending_code": None, "pending_step": None, "pending_alternatives": None,
         }
         self.report({"INFO"}, "已清除")
+        return {"FINISHED"}
+
+
+# ------------------------------------------------------------
+#  Operator – 编辑项目偏好文件（类似 CLAUDE.md）
+# ------------------------------------------------------------
+
+class AI_OT_edit_project_context(bpy.types.Operator):
+    """在弹出对话框中编辑项目偏好文件"""
+    bl_idname = "ai_agent.edit_project_context"
+    bl_label = "编辑项目偏好"
+    bl_description = "编辑 project_context.md，写入项目惯例、命名规范等，Agent 会自动读取注入"
+
+    content: bpy.props.StringProperty(
+        name="内容",
+        description="project_context.md 的内容",
+        default="",
+    )
+
+    def invoke(self, context, event):
+        ProjectContext.ensure_default()
+        self.content = ProjectContext.read_raw()
+        return context.window_manager.invoke_props_dialog(self, width=500)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="项目偏好文件 (project_context.md)", icon="TEXT")
+        layout.label(text="写入命名规范、材质风格、项目惯例等，Agent 启动时自动注入", icon="INFO")
+        layout.separator()
+        layout.prop(self, "content", text="")
+        layout.separator()
+        if ProjectContext.has_content():
+            layout.label(text="✓ 当前已有有效内容，将注入 Agent system prompt", icon="CHECKMARK")
+        else:
+            layout.label(text="提示：填写实际内容后才会注入（注释不计入）", icon="INFO")
+
+    def execute(self, context):
+        ProjectContext.write(self.content)
+        SystemPromptCache.invalidate_all()  # 内容变了，清除 prompt 缓存
+        self.report({"INFO"}, "项目偏好已保存，下次 Agent 启动时生效")
+        return {"FINISHED"}
+
+
+class AI_OT_open_project_context(bpy.types.Operator):
+    """在文件管理器中打开项目偏好文件"""
+    bl_idname = "ai_agent.open_project_context"
+    bl_label = "打开文件位置"
+    bl_description = "在文件管理器中打开 project_context.md 所在目录"
+
+    def execute(self, context):
+        import subprocess
+        ProjectContext.ensure_default()
+        path = ProjectContext.get_path()
+        folder = os.path.dirname(path)
+        try:
+            if os.name == 'nt':
+                subprocess.Popen(f'explorer /select,"{path}"')
+            elif sys.platform == 'darwin':
+                subprocess.Popen(['open', folder])
+            else:
+                subprocess.Popen(['xdg-open', folder])
+            self.report({"INFO"}, f"已打开: {folder}")
+        except Exception as e:
+            self.report({"WARNING"}, f"无法打开文件夹: {e}")
         return {"FINISHED"}
 
 
@@ -2345,13 +2486,12 @@ class AI_OT_view_code(bpy.types.Operator):
 class AI_OT_clear_cache(bpy.types.Operator):
     bl_idname = "ai_agent.clear_cache"
     bl_label = "清空缓存"
-    bl_description = "清空全局缓存（不重置统计）"
+    bl_description = "清空本地磁盘缓存（计划缓存 + 响应缓存），不重置统计"
 
     def execute(self, context):
-        global _global_cache
-        count = len(_global_cache)
-        _global_cache = {}
-        self.report({"INFO"}, f"已清空 {count} 条缓存")
+        _cache_clear_all()
+        stats = _cache_get_all_stats()
+        self.report({"INFO"}, "已清空全部本地缓存")
         return {"FINISHED"}
 
 
@@ -2533,17 +2673,25 @@ class AI_OT_more_menu(bpy.types.Operator):
         row.label(text=f"总计: {stats['total_tokens']}")
         row.label(text=f"请求: {stats['total_requests']}")
 
-        # 本地缓存统计（完全跳过 API 调用）
+        # ── 本地磁盘缓存统计 ──
         col.separator()
-        local_hits = stats['cache_hits']
-        similar_hits = stats.get("similar_hits", 0)
-        total_attempts = local_hits + stats.get("cache_misses", 0)
-        local_rate = (local_hits / total_attempts * 100) if total_attempts > 0 else 0
-        col.label(text=f"本地缓存: {local_hits}次 ({local_rate:.1f}%)")
-        if similar_hits > 0:
-            col.label(text=f"  其中相似匹配: {similar_hits}次")
+        try:
+            disk_stats = _cache_get_all_stats()
+            plan_s = disk_stats["plan_cache"]
+            resp_s = disk_stats["response_cache"]
 
-        # API 服务端缓存统计（降低费用）
+            local_hits = stats.get("cache_hits", 0)
+            total_attempts = local_hits + stats.get("cache_misses", 0)
+            local_rate = (local_hits / total_attempts * 100) if total_attempts > 0 else 0
+            col.label(text=f"本地缓存命中: {local_hits}次 ({local_rate:.1f}%)")
+            col.label(text=f"  计划缓存: {plan_s['valid']}条有效 / {plan_s['total_hits']}次命中")
+            col.label(text=f"  响应缓存: {resp_s['valid']}条有效 / 节省{resp_s['saved_tokens']}tokens")
+            col.label(text=f"  磁盘占用: {disk_stats['total_size_kb']:.1f} KB")
+        except Exception:
+            local_hits = stats.get("cache_hits", 0)
+            col.label(text=f"本地缓存: {local_hits}次")
+
+        # ── API 服务端缓存统计（降低费用）──
         api_cache_hits = stats.get("api_cache_hits", 0)
         api_cache_read = stats.get("api_cache_read", 0)
         api_requests = stats['total_requests']
@@ -2564,22 +2712,31 @@ class AI_OT_more_menu(bpy.types.Operator):
 
         # ---- API 检测 ----
         box = layout.box()
-        box.label(text="API 检测", icon="SCRIPT")
+        # ---- 项目偏好文件（类似 CLAUDE.md）----
+        box = layout.box()
+        box.label(text="项目偏好 (project_context.md)", icon="TEXT")
         col = box.column(align=True)
-        col.prop(prefs, "enable_api_check", text="模型联网检测API", icon="URL")
-
-        # 显示缓存状态
-        from .examples_manager import BlenderAPIChecker
-        if BlenderAPIChecker.is_cache_valid():
-            api_info = BlenderAPIChecker.load_api_cache()
-            if api_info:
-                col.label(text=f"✓ 缓存有效 (v{api_info.get('version', '?')})", icon="CHECKMARK")
+        if ProjectContext.has_content():
+            col.label(text="✓ 已加载，将注入所有模式", icon="CHECKMARK")
         else:
-            col.label(text="⚠ 缓存无效或过期", icon="ERROR")
-
+            col.label(text="未配置（可选）", icon="INFO")
+        col.label(text="写入命名规范/材质风格/项目惯例，Agent 自动读取")
         row = col.row(align=True)
-        row.operator(AI_OT_update_api_cache.bl_idname, text="更新缓存", icon="FILE_REFRESH")
-        row.operator(AI_OT_view_api_cache.bl_idname, text="查看", icon="VIEWZOOM")
+        row.operator(AI_OT_edit_project_context.bl_idname, text="编辑偏好文件", icon="TEXT")
+        row.operator(AI_OT_open_project_context.bl_idname, text="", icon="FILE_FOLDER")
+
+        # ---- 版本信息（本地内省，替代联网爬虫）----
+        box = layout.box()
+        box.label(text="Blender 版本适配", icon="BLENDER")
+        col = box.column(align=True)
+        v_str = BlenderVersionInfo.get_version_string()
+        col.label(text=f"当前版本: Blender {v_str}", icon="CHECKMARK")
+        notes = BlenderVersionInfo.get_version_notes()
+        if notes:
+            col.label(text=f"版本适配提示: {len(notes)} 条，已自动注入")
+        else:
+            col.label(text="无特殊版本适配需求")
+        col.label(text="（本地内省，无需联网）", icon="INFO")
 
 
 # ------------------------------------------------------------
@@ -2718,6 +2875,7 @@ class AI_PT_agent(bpy.types.Panel):
                 "planning": "规划中",
                 "executing": "执行中",
                 "verifying": "验证中",
+                "running": "Agent 运行中",
             }
             phase_text = phase_labels.get(state["phase"], "处理中")
             chat_box.label(text=f"⏳ {phase_text}...", icon="TIME")
@@ -3252,6 +3410,8 @@ classes = (
     AI_OT_example_delete,
     AI_OT_examples_manage,
     AI_OT_add_step,
+    AI_OT_edit_project_context,
+    AI_OT_open_project_context,
     AI_PT_agent,
 )
 

@@ -1,7 +1,9 @@
 # ------------------------------------------------------------
-#  Examples Manager - 示例库管理
+#  Examples Manager - 示例库管理 + 项目上下文记忆
 # ------------------------------------------------------------
 #  录制 Blender 用户操作，保存为 few-shot 示例供 LLM 参考
+#  新增：ProjectContext — 类似 Claude Code 的 CLAUDE.md，
+#        用户写入的项目偏好/惯例作为稳定 system prompt 前缀注入
 # ------------------------------------------------------------
 
 import bpy
@@ -1390,3 +1392,268 @@ class BlenderAPIChecker:
             return False
 
         return True
+
+
+# ------------------------------------------------------------
+#  ProjectContext — 类似 CLAUDE.md 的用户记忆/偏好文件
+# ------------------------------------------------------------
+#  用途：用户在此写入项目惯例、命名规范、风格偏好等，
+#        Agent 启动时自动注入 system prompt（稳定前缀）。
+#
+#  对比 few-shot 示例的优势：
+#    - 不消耗大量 tokens（只注入核心偏好，不是完整代码）
+#    - 跨会话持久（每次 Agent 启动都会读取）
+#    - 用户可自由编辑（纯文本 Markdown）
+#    - 对 Agentic Loop 和经典模式都生效
+# ------------------------------------------------------------
+
+DEFAULT_PROJECT_CONTEXT = """\
+# Blender 项目偏好（由 AI Agent 读取）
+
+## 命名规范
+<!-- 在此写你的物体命名习惯，例如：
+- 网格物体用大驼峰：TreeTrunk、RockA
+- 材质用 Mat_ 前缀：Mat_Wood、Mat_Metal
+- 骨骼用 rig_ 前缀
+-->
+
+## 单位与尺寸
+<!-- 例如：
+- 场景单位：米（默认）
+- 人物身高参考：1.75m
+- 建筑天花板高度：2.8m
+-->
+
+## 材质风格
+<!-- 例如：
+- 默认使用 Principled BSDF
+- 金属材质：Metallic=1.0, Roughness=0.3
+- 玻璃：Transmission=1.0, IOR=1.45
+-->
+
+## 常用集合结构
+<!-- 例如：
+- Scene_Objects：主要场景物体
+- Lights：所有灯光
+- Cameras：所有相机
+-->
+
+## 其他偏好
+<!-- 在此补充任何对 Agent 有用的项目信息 -->
+"""
+
+
+class ProjectContext:
+    """
+    用户项目上下文/偏好文件管理。
+    文件路径：addon/project_context.md
+
+    类似 Claude Code 的 CLAUDE.md：
+    - 用户手动维护的项目惯例和偏好
+    - 每次 Agent 启动时自动注入 system prompt 稳定前缀
+    - Agentic Loop 和经典模式都生效
+    """
+
+    FILENAME = "project_context.md"
+
+    @classmethod
+    def get_path(cls) -> str:
+        addon_dir = os.path.dirname(os.path.realpath(__file__))
+        return os.path.join(addon_dir, cls.FILENAME)
+
+    @classmethod
+    def exists(cls) -> bool:
+        return os.path.exists(cls.get_path())
+
+    @classmethod
+    def read(cls) -> str:
+        """读取项目上下文内容"""
+        path = cls.get_path()
+        if not os.path.exists(path):
+            return ""
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+            # 过滤掉 HTML 注释（用户的说明性注释）
+            import re
+            content = re.sub(r'<!--.*?-->', '', content, flags=re.DOTALL)
+            # 过滤掉空行过多
+            content = re.sub(r'\n{3,}', '\n\n', content)
+            return content.strip()
+        except Exception as e:
+            print(f"[ProjectContext] 读取失败: {e}")
+            return ""
+
+    @classmethod
+    def read_raw(cls) -> str:
+        """读取原始内容（含注释，用于编辑器显示）"""
+        path = cls.get_path()
+        if not os.path.exists(path):
+            return DEFAULT_PROJECT_CONTEXT
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return DEFAULT_PROJECT_CONTEXT
+
+    @classmethod
+    def write(cls, content: str):
+        """写入项目上下文"""
+        try:
+            with open(cls.get_path(), "w", encoding="utf-8") as f:
+                f.write(content)
+            print(f"[ProjectContext] 已保存: {cls.get_path()}")
+        except Exception as e:
+            print(f"[ProjectContext] 写入失败: {e}")
+
+    @classmethod
+    def ensure_default(cls):
+        """如果文件不存在，创建默认模板"""
+        if not cls.exists():
+            cls.write(DEFAULT_PROJECT_CONTEXT)
+            print(f"[ProjectContext] 已创建默认模板: {cls.get_path()}")
+
+    @classmethod
+    def get_prompt_section(cls) -> str:
+        """
+        获取注入 system prompt 的内容。
+        返回空字符串表示无需注入。
+        """
+        content = cls.read()
+        if not content:
+            return ""
+        # 检查是否只剩标题（用户没有填写实际内容）
+        lines = [l.strip() for l in content.split('\n') if l.strip()]
+        non_header = [l for l in lines if not l.startswith('#')]
+        if not non_header:
+            return ""  # 只有标题，没有实际内容，不注入
+        return f"\n\n## 项目偏好与惯例\n{content}"
+
+    @classmethod
+    def has_content(cls) -> bool:
+        """检查是否有有效内容"""
+        return bool(cls.get_prompt_section())
+
+
+# ------------------------------------------------------------
+#  BlenderVersionInfo — 本地内省版本适配信息（替代联网爬虫）
+# ------------------------------------------------------------
+#  原 BlenderAPIChecker 联网爬 docs.blender.org 的问题：
+#    1. HTML 结构随时变，解析脆弱
+#    2. LLM 训练数据已包含 bpy API，无需外部提示
+#    3. 联网在某些环境下不可用（防火墙/离线）
+#    4. 爬取时间长，阻塞 Agent 启动
+#
+#  新方案：只做本地内省 + 版本特异性提示（真正有用的信息）
+# ------------------------------------------------------------
+
+class BlenderVersionInfo:
+    """
+    本地 Blender 版本信息内省。
+    只提取真正有价值的版本特异性信息注入 system prompt。
+    """
+
+    _cache: dict = {}  # 进程级缓存，避免重复内省
+
+    @classmethod
+    def get_version_tuple(cls) -> tuple:
+        return bpy.app.version  # (major, minor, patch)
+
+    @classmethod
+    def get_version_string(cls) -> str:
+        v = bpy.app.version
+        return f"{v[0]}.{v[1]}.{v[2]}"
+
+    @classmethod
+    def get_version_notes(cls) -> str:
+        """
+        获取当前版本的重要 API 变化提示。
+        这是真正有价值的信息：LLM 可能知道旧 API，但不知道你用的是哪个版本。
+        """
+        v = bpy.app.version
+        notes = []
+
+        if v >= (4, 0, 0):
+            notes.append("Principled BSDF: 'Specular' 改名为 'Specular IOR Level'")
+            notes.append("渲染引擎: EEVEE 升级为 EEVEE Next，使用 'BLENDER_EEVEE_NEXT'")
+            notes.append("材质: 'Transmission' 改名为 'Transmission Weight'")
+
+        if v >= (4, 1, 0):
+            notes.append("节点: 部分着色器节点输入顺序有变化，建议用 node.inputs.get('名称') 而非索引")
+
+        if v >= (4, 2, 0):
+            notes.append("插件系统: 使用扩展（extensions）系统，目录结构有变化")
+            notes.append("Light Linking: 灯光关联功能可用")
+
+        if v >= (4, 3, 0):
+            notes.append("Principled BSDF: 新增 'Sheen Roughness' 输入")
+
+        return notes
+
+    @classmethod
+    def get_available_render_engines(cls) -> list:
+        """获取当前可用的渲染引擎（基于版本判断）"""
+        v = bpy.app.version
+        if v >= (4, 0, 0):
+            return ["BLENDER_EEVEE_NEXT", "CYCLES", "BLENDER_WORKBENCH"]
+        return ["BLENDER_EEVEE", "CYCLES", "BLENDER_WORKBENCH"]
+
+    @classmethod
+    def get_context_summary(cls) -> dict:
+        """获取完整上下文摘要（带进程级缓存）"""
+        if cls._cache:
+            return cls._cache
+
+        v = bpy.app.version
+        summary = {
+            "version": cls.get_version_string(),
+            "version_tuple": v,
+            "render_engines": cls.get_available_render_engines(),
+            "version_notes": cls.get_version_notes(),
+            "python_version": f"{bpy.app.version_cycle}",
+        }
+
+        # 检测已安装的关键插件
+        available_addons = []
+        check_addons = ["node_wrangler", "looptools", "extra_mesh_objects",
+                        "animation_nodes", "rigify", "io_scene_fbx"]
+        for addon in check_addons:
+            try:
+                if addon in bpy.context.preferences.addons:
+                    available_addons.append(addon)
+            except Exception:
+                pass
+        summary["available_addons"] = available_addons
+
+        cls._cache = summary
+        return summary
+
+    @classmethod
+    def get_prompt_section(cls) -> str:
+        """
+        生成注入 system prompt 的版本信息段落。
+        只包含真正有价值的版本特异性信息，不包含 LLM 已知的通用 API。
+        """
+        info = cls.get_context_summary()
+        v_str = info["version"]
+        notes = info.get("version_notes", [])
+        engines = info.get("render_engines", [])
+        addons = info.get("available_addons", [])
+
+        lines = [f"\n\n## 当前 Blender 环境 (v{v_str})"]
+        lines.append(f"渲染引擎: {', '.join(engines)}")
+
+        if notes:
+            lines.append("\n版本特异性 API 变化（重要）：")
+            for note in notes:
+                lines.append(f"  - {note}")
+
+        if addons:
+            lines.append(f"\n已启用插件: {', '.join(addons)}")
+
+        return "\n".join(lines)
+
+    @classmethod
+    def invalidate_cache(cls):
+        cls._cache = {}
+

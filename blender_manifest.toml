@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "ai_agent"
-version = "1.0.0"
+version = "1.1.0"
 name = "峰 の AI Agent"
-tagline = "Cursor 风格 AI Agent：目标规划 → RAG → 执行 → 验证"
+tagline = "Agent / Plan / Ask 三模式 + Tool-Use 闭环 + RAG + 多会话"
 maintainer = "姺峰"
 type = "add-on"
 license = ["SPDX:MIT"]
@@ -12,3 +12,4 @@ blender_version_min = "4.2.0"
 
 [permissions]
 network = "调用 AI API 接口"
+
